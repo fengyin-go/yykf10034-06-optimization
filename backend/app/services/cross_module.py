@@ -38,6 +38,79 @@ def _find_entries_like(module: str, field: str, value: str) -> list[dict[str, An
 
 
 # ─────────────────────────────────────────────
+# 共享判定：赛程 / 成绩 / 申诉 之间的关联解析
+# 成绩的「关联赛程」既可能是赛程 id，也可能是对阵/赛事/轮次名称，
+# 统一在此解析，批量确认与晋级校验都复用同一套口径。
+# ─────────────────────────────────────────────
+def resolve_schedule(score_entry: dict[str, Any]) -> dict[str, Any] | None:
+    """根据成绩单的「关联赛程」反查赛程单（优先按 id 精确匹配）。"""
+    ref = str(score_entry.get("关联赛程", "")).strip()
+    if not ref:
+        return None
+    for schedule in store.rows("schedule"):
+        if str(schedule.get("id", "")) == ref:
+            return schedule
+    for schedule in store.rows("schedule"):
+        if (ref.casefold() in str(schedule.get("对阵双方", "")).casefold()
+                or ref.casefold() in str(schedule.get("关联赛事", "")).casefold()
+                or ref.casefold() in str(schedule.get("轮次", "")).casefold()):
+            return schedule
+    return None
+
+
+def scores_for_schedule(schedule_id: int | str) -> list[dict[str, Any]]:
+    """返回挂在指定赛程下的全部成绩单。"""
+    target = str(schedule_id)
+    result: list[dict[str, Any]] = []
+    for score in store.rows("score"):
+        schedule = resolve_schedule(score)
+        if schedule is not None and str(schedule.get("id", "")) == target:
+            result.append(score)
+    return result
+
+
+def active_protests_for_schedule(schedule_id: int | str) -> list[dict[str, Any]]:
+    """返回指定赛程下仍有效的申诉（受理中即冻结；已裁决不再阻断晋级）。"""
+    target = str(schedule_id)
+    active: list[dict[str, Any]] = []
+    for protest in store.rows("protest"):
+        if protest.get("status") != "受理中":
+            continue
+        ref = str(protest.get("关联赛程", "")).strip()
+        if ref == target:
+            active.append(protest)
+            continue
+        schedule = store.find("schedule", int(target)) if target.isdigit() else None
+        if schedule is not None and (
+            ref == str(schedule.get("对阵双方", ""))
+            or ref.casefold() in str(schedule.get("对阵双方", "")).casefold()
+        ):
+            active.append(protest)
+    return active
+
+
+def is_schedule_frozen(schedule_id: int | str) -> bool:
+    """该场比赛当前是否存在有效申诉冻结。"""
+    return bool(active_protests_for_schedule(schedule_id))
+
+
+def freeze_scores_for_schedule(schedule_id: int | str, reason: str) -> list[dict[str, Any]]:
+    """冻结指定赛程下的全部成绩单，返回被冻结的条目。"""
+    frozen: list[dict[str, Any]] = []
+    for score in scores_for_schedule(schedule_id):
+        score["确认状态"] = "已争议"
+        score["status"] = "已争议"
+        score["abnormal"] = True
+        score["pending"] = True
+        note = str(score.get("备注说明", ""))
+        tag = f"申诉冻结 - {reason}"
+        if tag not in note:
+            score["备注说明"] = f"{note}；{tag}" if note else tag
+        frozen.append(score)
+    return frozen
+
+
+# ─────────────────────────────────────────────
 # 规则 1：schedule 确认赛程 → 更新 ranking 参赛场次
 # 逻辑：schedule 确认后，找到关联赛事下的同队伍 ranking 记录，
 #       将对应队伍的胜场数 +1（表示一场比赛已确认）。
@@ -85,22 +158,22 @@ def on_score_confirmed(score_entry: dict[str, Any]) -> list[str]:
     """成绩确认 → 重新计算排名统计的总积分。"""
     logs: list[str] = []
     team_name = str(score_entry.get("队伍名称", ""))
-    schedule_ref = str(score_entry.get("关联赛程", ""))
     score_value = try_int(score_entry.get("得分值", 0))
     if not team_name:
         return logs
 
-    # 从关联赛程中找到对应赛事
-    schedules = store.rows("schedule")
-    event_name = ""
-    for s in schedules:
-        # 尝试多种匹配方式：id、对阵双方、关联赛事、轮次
-        if (str(s.get("id", "")) == schedule_ref
-                or schedule_ref.casefold() in str(s.get("对阵双方", "")).casefold()
-                or schedule_ref.casefold() in str(s.get("关联赛事", "")).casefold()
-                or schedule_ref.casefold() in str(s.get("轮次", "")).casefold()):
-            event_name = str(s.get("关联赛事", ""))
-            break
+    # 幂等防护：同一条成绩只能入榜一次，批次中断重试时不得重复累计积分。
+    if score_entry.get("积分已入榜"):
+        logs.append(
+            f"[score→ranking] 成绩单 {score_entry.get('id', '')}（队伍「{team_name}」）"
+            "此前已计入排名，本次跳过避免重复入榜"
+        )
+        return logs
+
+    # 从关联赛程中找到对应赛事（优先按赛程 id 精确解析）
+    schedule = resolve_schedule(score_entry)
+    event_name = str(schedule.get("关联赛事", "")) if schedule is not None else ""
+    schedule_ref = str(score_entry.get("关联赛程", ""))
     if not event_name:
         # 如果没有找到精确匹配，尝试用 schedule_ref 本身作为 event 名称
         events = store.rows("event")
@@ -111,6 +184,7 @@ def on_score_confirmed(score_entry: dict[str, Any]) -> list[str]:
     if not event_name:
         event_name = schedule_ref
 
+    counted = False
     rankings = store.rows("ranking")
     for ranking in rankings:
         # 首先尝试完全匹配（event_name + team_name）
@@ -120,6 +194,7 @@ def on_score_confirmed(score_entry: dict[str, Any]) -> list[str]:
             ranking["总积分"] = str(current_score + score_value)
             ranking["统计时间"] = str(score_entry.get("登记时间", ""))
             ranking["pending"] = True
+            counted = True
             logs.append(
                 f"[score→ranking] 队伍「{team_name}」总积分从 {current_score} 更新为 {current_score + score_value}"
             )
@@ -130,9 +205,14 @@ def on_score_confirmed(score_entry: dict[str, Any]) -> list[str]:
             ranking["总积分"] = str(current_score + score_value)
             ranking["统计时间"] = str(score_entry.get("登记时间", ""))
             ranking["pending"] = True
+            counted = True
             logs.append(
                 f"[score→ranking(宽匹配)] 队伍「{team_name}」总积分从 {current_score} 更新为 {current_score + score_value}"
             )
+
+    # 实际写入排名后打上入榜标记，作为重试去重的依据。
+    if counted:
+        score_entry["积分已入榜"] = True
     return logs
 
 
@@ -146,17 +226,38 @@ def on_protest_accepted(protest_entry: dict[str, Any]) -> list[str]:
     schedule_name = str(protest_entry.get("关联赛程", ""))
     protest_team = str(protest_entry.get("申诉队伍", ""))
 
-    scores = store.rows("score")
-    for score in scores:
-        if str(score.get("关联赛程", "")) == schedule_name:
-            score["确认状态"] = "已争议"
-            score["status"] = "已争议"
-            score["abnormal"] = True
-            score["pending"] = True
-            score["备注说明"] = f"申诉冻结 - 申诉队伍：{protest_team}"
-            logs.append(
-                f"[protest→score] 成绩单 {score['id']}（赛程「{schedule_name}」）已冻结"
-            )
+    # 优先按赛程 id 精确解析，兼容历史按对阵/名称登记的数据。
+    schedule_id: str | None = None
+    if schedule_name.isdigit() and store.find("schedule", int(schedule_name)) is not None:
+        schedule_id = schedule_name
+    else:
+        for schedule in store.rows("schedule"):
+            if (schedule_name == str(schedule.get("对阵双方", ""))
+                    or schedule_name.casefold() in str(schedule.get("对阵双方", "")).casefold()):
+                schedule_id = str(schedule.get("id", ""))
+                break
+
+    if schedule_id is None:
+        # 回退到旧的按名称直接匹配逻辑，避免破坏既有样例数据。
+        for score in store.rows("score"):
+            if str(score.get("关联赛程", "")) == schedule_name:
+                score["确认状态"] = "已争议"
+                score["status"] = "已争议"
+                score["abnormal"] = True
+                score["pending"] = True
+                score["备注说明"] = f"申诉冻结 - 申诉队伍：{protest_team}"
+                logs.append(
+                    f"[protest→score] 成绩单 {score['id']}（赛程「{schedule_name}」）已冻结"
+                )
+        return logs
+
+    frozen = freeze_scores_for_schedule(
+        schedule_id, f"申诉队伍：{protest_team}；申诉单 {protest_entry.get('id', '')}"
+    )
+    for score in frozen:
+        logs.append(
+            f"[protest→score] 成绩单 {score['id']}（赛程「{schedule_name}」）已冻结"
+        )
     return logs
 
 

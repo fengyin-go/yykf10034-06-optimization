@@ -6,6 +6,7 @@ from app.services.event import EventService
 from app.services.team import TeamService
 from app.services.schedule import ScheduleService
 from app.services.score import ScoreService
+from app.services.score_batch import ScoreBatchService
 from app.services.ranking import RankingService
 from app.services.protest import ProtestService
 from app.services.venue import VenueService
@@ -28,6 +29,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "team": TeamService(),
     "schedule": ScheduleService(),
     "score": ScoreService(),
+    "score_batch": ScoreBatchService(),
     "ranking": RankingService(),
     "protest": ProtestService(),
     "venue": VenueService(),
